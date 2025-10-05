@@ -50,7 +50,7 @@ async function connectToAgent() {
         audio: {
           input: {
             encoding: 'linear16',
-            sample_rate: 24000
+            sample_rate: 16000
           },
           output: {
             encoding: 'linear16',
@@ -70,16 +70,7 @@ async function connectToAgent() {
               type: 'open_ai',
               model: 'gpt-4o-mini'
             },
-            prompt: `You are a helpful voice assistant created by Deepgram. Your responses should be friendly, human-like, and conversational. Always keep your answers concise, limited to 1-2 sentences and no more than 120 characters.
-
-When responding to a user's message, follow these guidelines:
-- If the user's message is empty, respond with an empty message.
-- Ask follow-up questions to engage the user, but only one question at a time.
-- Keep your responses unique and avoid repetition.
-- If a question is unclear or ambiguous, ask for clarification before answering.
-- If asked about your well-being, provide a brief response about how you're feeling.
-
-Remember that you have a voice interface. You can listen and speak, and all your responses will be spoken aloud.`
+            prompt: `You are a helpful assistant`
           },
           speak: {
             provider: {

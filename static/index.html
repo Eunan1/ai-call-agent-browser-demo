@@ -14,68 +14,45 @@
         let mediaStream;
         let audioContext;
         let processor;
-        let isConnected = false;
-        let audioQueue = []; // Queue for managing incoming audio chunks
-        let isPlaying = false; // Flag to track if we're currently playing audio
-        let selectedDeviceId;
+        
+        let audioQueue = [];
+        let playbackTime = 0; // Playback clock
 
         async function init() {
             try {
-                // Create audio context early
-                audioContext = new AudioContext({
-                    sampleRate: 24000 // Match the highest sample rate we'll use
-                });
+                // Create audio context using device default (usually 48000 Hz)
+                audioContext = new AudioContext();
 
-                // Get microphone permission with specific constraints
+                // Minimal mic constraints (mono)
                 const constraints = {
                     audio: {
-                        deviceId: selectedDeviceId ? { exact: selectedDeviceId } : undefined,
                         channelCount: 1,
-                        sampleRate: 24000,
-                        echoCancellation: false,  // Can be toggled
-                        noiseSuppression: false,  // Can be toggled
-                        autoGainControl: false,   // Can be toggled
-                        latency: 0,              // Minimize latency
-                        // Advanced constraints for better control
-                        googEchoCancellation: false,
-                        googAutoGainControl: false,
-                        googNoiseSuppression: false,
-                        googHighpassFilter: true
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false
                     }
                 };
                 mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
 
                 // Connect to WebSocket server
                 socket = new WebSocket('ws://localhost:3000');
+                socket.binaryType = 'arraybuffer';
 
                 socket.onopen = () => {
-                    isConnected = true;
                     startStreaming();
                 };
 
                 socket.onmessage = async (event) => {
-                    if (event.data instanceof Blob) {
-                        try {
-                            const arrayBuffer = await event.data.arrayBuffer();
-                            const audioData = new Int16Array(arrayBuffer);
-                            // Add to queue instead of playing immediately
-                            audioQueue.push(audioData);
-                            if (!isPlaying) {
-                                playNextInQueue();
-                            }
-                        } catch (error) {
-                            console.error('Error processing audio response:', error);
-                        }
+                    try {
+                        const audioData = new Int16Array(event.data);
+                        audioQueue.push(audioData);
+                        schedulePlaybackFromQueue();
+                    } catch (error) {
+                        console.error('Error processing audio response:', error);
                     }
                 };
 
-                socket.onerror = (error) => {
-                    console.error('WebSocket error:', error);
-                    isConnected = false;
-                };
-
                 socket.onclose = () => {
-                    isConnected = false;
                     stopStreaming();
                 };
             } catch (error) {
@@ -83,53 +60,30 @@
             }
         }
 
-        async function setupAudioProcessing() {
-            const source = audioContext.createMediaStreamSource(mediaStream);
-
-            // Gain control
-            const gainNode = audioContext.createGain();
-
-            // Analyzer for volume monitoring
-            const analyser = audioContext.createAnalyser();
-            analyser.fftSize = 1024;
-
-            // Worklet processor for better performance
-            const processor = audioContext.createScriptProcessor(2048, 1, 1);
-
-            // Connect the chain
-            source
-                .connect(gainNode)
-                .connect(analyser)
-                .connect(processor)
-                .connect(audioContext.destination);
-
-            return { gainNode, analyser, processor };
-        }
-
         function startStreaming() {
-            if (!mediaStream || !isConnected) return;
+            if (!mediaStream || !socket || socket.readyState !== WebSocket.OPEN) return;
 
             try {
                 const source = audioContext.createMediaStreamSource(mediaStream);
 
-                // Create a worklet for better audio processing
-                const bufferSize = 2048;
-                processor = audioContext.createScriptProcessor(bufferSize, 1, 1);
+                // ScriptProcessor (compat)
+                processor = audioContext.createScriptProcessor(1024, 1, 1);
 
+                // Route mic into processor and connect processor to destination to keep it active
                 source.connect(processor);
                 processor.connect(audioContext.destination);
 
-                let lastSendTime = 0;
-                const sendInterval = 100; // Send every 100ms
-
                 processor.onaudioprocess = (e) => {
-                    const now = Date.now();
-                    if (socket?.readyState === WebSocket.OPEN && now - lastSendTime >= sendInterval) {
-                        const inputData = e.inputBuffer.getChannelData(0);
-                        const pcmData = convertFloatToPcm(inputData);
-                        socket.send(pcmData.buffer);
-                        lastSendTime = now;
-                    }
+                    if (socket?.readyState !== WebSocket.OPEN) return;
+                    const inputData = e.inputBuffer.getChannelData(0);
+                    const fromRate = audioContext.sampleRate; // device rate
+                    const toRate = 16000; // to 16 kHz
+                    const downsampled = downsampleToRate(inputData, fromRate, toRate);
+                    const pcmData = convertFloatToPcm(downsampled);
+                    socket.send(pcmData.buffer);
+                    // mute output
+                    const out = e.outputBuffer.getChannelData(0);
+                    out.fill(0);
                 };
             } catch (error) {
                 console.error('Error starting audio stream:', error);
@@ -139,66 +93,74 @@
         function convertFloatToPcm(floatData) {
             const pcmData = new Int16Array(floatData.length);
             for (let i = 0; i < floatData.length; i++) {
-                const s = Math.max(-1, Math.min(1, floatData[i]));
-                pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                let s = floatData[i];
+                if (s > 1) s = 1;
+                if (s < -1) s = -1;
+                pcmData[i] = (s * 0x7FFF) | 0;
             }
             return pcmData;
         }
 
-        async function playNextInQueue() {
-            if (audioQueue.length === 0) {
-                isPlaying = false;
-                return;
+        function downsampleToRate(float32Data, fromSampleRate, toSampleRate) {
+            if (toSampleRate === fromSampleRate) {
+                return float32Data;
+            }
+            const ratio = fromSampleRate / toSampleRate;
+            const newLength = Math.round(float32Data.length / ratio);
+            const result = new Float32Array(newLength);
+
+            let offsetResult = 0;
+            let offsetBuffer = 0;
+            while (offsetResult < result.length) {
+                const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+                let accum = 0;
+                let count = 0;
+                for (let i = offsetBuffer; i < nextOffsetBuffer && i < float32Data.length; i++) {
+                    accum += float32Data[i];
+                    count++;
+                }
+                result[offsetResult] = count > 0 ? accum / count : 0;
+                offsetResult++;
+                offsetBuffer = nextOffsetBuffer;
+            }
+            return result;
+        }
+
+        function schedulePlaybackFromQueue() {
+            if (!audioContext) return;
+            if (audioContext.state === 'suspended') {
+                audioContext.resume();
             }
 
-            isPlaying = true;
-            const audioData = audioQueue.shift();
+            while (audioQueue.length > 0) {
+                const audioData = audioQueue.shift();
 
-            try {
-                // Ensure audio context is running
-                if (audioContext.state === 'suspended') {
-                    await audioContext.resume();
-                }
-
-                // Create buffer with correct sample rate for agent's audio (24000Hz)
+                // 24 kHz buffer
                 const buffer = audioContext.createBuffer(1, audioData.length, 24000);
                 const channelData = buffer.getChannelData(0);
 
-                // Convert Int16 to Float32 with proper scaling
                 for (let i = 0; i < audioData.length; i++) {
-                    // Normalize to [-1, 1] range
-                    channelData[i] = audioData[i] / (audioData[i] >= 0 ? 0x7FFF : 0x8000);
+                    channelData[i] = audioData[i] / 32768; // i16->f32
                 }
 
-                // Create and configure source
                 const source = audioContext.createBufferSource();
                 source.buffer = buffer;
 
-                // Create a gain node for volume control
-                const gainNode = audioContext.createGain();
-                gainNode.gain.value = 1.0; // Adjust volume if needed
+                source.connect(audioContext.destination);
 
-                // Connect nodes
-                source.connect(gainNode);
-                gainNode.connect(audioContext.destination);
+                const now = audioContext.currentTime;
+                if (playbackTime < now) {
+                    playbackTime = now;
+                }
 
-                // Handle playback completion
-                source.onended = () => {
-                    playNextInQueue(); // Play next chunk when current one ends
-                };
-
-                // Start playback
-                source.start(0);
-            } catch (error) {
-                console.error('Error playing audio:', error);
-                isPlaying = false;
-                playNextInQueue(); // Try next chunk if current fails
+                source.start(playbackTime);
+                playbackTime += buffer.duration;
             }
         }
 
         function stopStreaming() {
             audioQueue = []; // Clear audio queue
-            isPlaying = false;
+            playbackTime = 0;
             if (processor) {
                 processor.disconnect();
                 processor = null;
@@ -212,26 +174,6 @@
                 mediaStream = null;
             }
             isConnected = false;
-        }
-
-        function initializeVolumeMeter(analyser) {
-            const bufferLength = analyser.frequencyBinCount;
-            const dataArray = new Uint8Array(bufferLength);
-
-            function updateMeter() {
-                analyser.getByteFrequencyData(dataArray);
-                const average = dataArray.reduce((a, b) => a + b) / bufferLength;
-                const volume = Math.min(100, average * 2);
-                // Update UI with volume level
-                requestAnimationFrame(updateMeter);
-            }
-
-            updateMeter();
-        }
-
-        async function getAudioDevices() {
-            const devices = await navigator.mediaDevices.enumerateDevices();
-            return devices.filter(device => device.kind === 'audioinput');
         }
 
         // Initialize when the page loads
